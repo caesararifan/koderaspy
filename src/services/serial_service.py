@@ -6,7 +6,8 @@ from src.utils.logger import get_logger
 class SerialService:
     def __init__(self):
         self.logger = get_logger()
-        self.port = os.getenv("SERIAL_PORT", "/dev/ttyUSB0")
+        # Pakai environment variable atau default ttyUSB0
+        self.port = os.getenv("SERIAL_PORT", "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0")
         self.baud = int(os.getenv("BAUD_RATE", 9600))
         self.connection = None
         self.connect()
@@ -14,7 +15,7 @@ class SerialService:
     def connect(self):
         try:
             self.connection = serial.Serial(self.port, self.baud, timeout=1)
-            time.sleep(2) # Wajib tunggu Arduino reset saat konek
+            time.sleep(2)  # Wajib tunggu ESP reset saat konek
             self.logger.info(f"[HARDWARE] Terhubung ke ESP32 di {self.port}")
         except Exception as e:
             self.logger.error(f"[HARDWARE] Gagal konek ke ESP32: {e}")

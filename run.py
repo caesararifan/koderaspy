@@ -1,33 +1,43 @@
 import os
-
-# --- BARIS SAKTI ANTI ERROR OMP ---
-# Bagus ini tetap dipertahankan, terutama kalau pakai library AI di beberapa environment
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-# ----------------------------------
-
-from dotenv import load_dotenv
+import cv2
+import time
+import threading
+from flask import Flask, Response, render_template # Tambahkan render_template
 from src.main_controller import MainController
-# Pastikan import ini sesuai dengan file utils/logger.py kamu
-# Kalau di file lain pakai get_logger, sesuaikan saja.
-from src.utils.logger import get_logger 
 
-# 1. Load Environment Variables
-load_dotenv()
+# Bunuh proses Flask lama
+os.system("sudo fuser -k 5000/tcp 2>/dev/null")
 
-# 2. Setup Logging (Opsional di sini, karena di dalam MainController sudah ada logger juga)
-# Tapi oke kalau mau log level global aplikasi
-logger = get_logger()
+app = Flask(__name__)
+controller = MainController()
 
-# 3. Jalankan Aplikasi
+# --- ROUTE BARU UNTUK DASHBOARD ---
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/video_feed')
+def video_feed():
+    def generate():
+        while True:
+            # Mengambil frame dari camera_service yang sedang berjalan
+            if controller.camera and controller.camera.cap:
+                frame = controller.camera.get_frame()
+                if frame is not None:
+                    _, buffer = cv2.imencode('.jpg', frame)
+                    yield (b'--frame\r\n'
+                           b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+            else:
+                time.sleep(1)
+    return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
+
 if __name__ == "__main__":
-    try:
-        app = MainController()
-        logger.info("Memulai Aplikasi Deteksi Sampah...")
-        
-        # PERBAIKAN DI SINI:
-        app.start() 
-        
-    except KeyboardInterrupt:
-        logger.info("Aplikasi dimatikan User.")
-    except Exception as e:
-        logger.critical(f"App Crash: {e}", exc_info=True)
+    print("[SYSTEM] Menjalankan Dashboard di http://localhost:5000")
+    
+    # Flask di Thread
+    t = threading.Thread(target=lambda: app.run(host='0.0.0.0', port=5000, threaded=True, use_reloader=False))
+    t.daemon = True
+    t.start()
+
+    # Main Controller
+    controller.start()

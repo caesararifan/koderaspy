@@ -1,111 +1,145 @@
 import time
+import cv2
+import requests
+import os
+import sys
+from pathlib import Path
+from dotenv import load_dotenv
 from src.services.camera_service import CameraService
 from src.services.serial_service import SerialService
-from src.services.qr_service import QrService
-from src.services.api_service import ApiService
-from src.utils.logger import get_logger
+
+# Load .env dengan path absolut
+base_dir = Path(__file__).resolve().parent.parent
+load_dotenv(dotenv_path=base_dir / '.env')
 
 class MainController:
     def __init__(self):
-        self.logger = get_logger()
+        raw_url = os.getenv("VPS_API_URL", "").strip()
+        base_api = raw_url.replace("/v1/transaction", "").rstrip("/")
         
-        # 1. Inisialisasi Semua Service
+        self.VPS_TRIGGER_URL = f"{base_api}/v1/device/check-trigger"
+        self.VPS_RESET_URL    = f"{base_api}/v1/device/reset"
+        self.VPS_SAVE_URL     = f"{base_api}/v1/transaction/save"
+        self.VPS_AI_URL       = os.getenv("VPS_AI_URL")
+
+        self.camera = None
+        self.is_session_active = False
+        self.current_qr_code = None
+        self.user_name = None
+        
         try:
-            self.camera = CameraService()
             self.serial = SerialService()
-            self.qr = QrService()
-            self.api = ApiService()
-            self.logger.info("[SYSTEM] Semua service berhasil di-load.")
-        except Exception as e:
-            self.logger.critical(f"[SYSTEM] Gagal inisialisasi: {e}")
-            exit(1)
+            self.serial_ready = True
+        except:
+            self.serial_ready = False
 
     def start(self):
-        """Loop utama aplikasi"""
-        self.logger.info("[SYSTEM] System Ready. Menunggu User...")
-        
-        # Pastikan Servo tertutup saat awal nyala
-        self.serial.send_command("CLOSE") 
+        os.system('clear')
+        print("="*50)
+        print("      SMART TRASH SYSTEM - STANDBY MODE")
+        print("="*50)
+        print(f"📡 API TARGET : {self.VPS_TRIGGER_URL}")
+        print("-"*50)
+        print("Menunggu perintah...", end="", flush=True)
 
+        while True:
+            try:
+                if not self.is_session_active:
+                    self.check_web_trigger()
+                else:
+                    self.process_trash_phase()
+                time.sleep(1)
+            except Exception as e:
+                print(f"\n[LOOP ERROR] {e}")
+                time.sleep(2)
+
+    def check_web_trigger(self):
         try:
-            while True:
-                # Loop ini akan terus berjalan menunggu user baru
-                self.run_session()
-                
-                # Jeda sebentar sebelum siap menerima user berikutnya
-                time.sleep(2) 
-                
-        except KeyboardInterrupt:
-            self.stop()
+            print(".", end="", flush=True)
+            res = requests.get(self.VPS_TRIGGER_URL, timeout=5)
+            if res.status_code == 200:
+                data = res.json()
+                if data.get("status") == "active":
+                    user = data.get("user", {})
+                    self.user_name = user.get("name", "User")
+                    self.current_qr_code = user.get("qr_code")
 
-    def run_session(self):
-        """Menjalankan 1 sesi lengkap dari Scan sampai Tutup"""
+                    print(f"\n\n🚀 TRIGGER DITERIMA: {self.user_name}")
+                    
+                    # Inisialisasi kamera satu kali di sini
+                    self.camera = CameraService()
+                    if self.camera.start_camera():
+                        print("✅ Kamera Flexible Berhasil Terhubung!")
+                        self.is_session_active = True
+                    else:
+                        print("❌ GAGAL: Kamera tidak merespon.")
+                        self.force_reset_server()
+        except:
+            pass
+
+    def process_trash_phase(self):
+        print(f"\n>>> SESI AKTIF: {self.user_name}")
         
-        # --- STEP 1: MENUNGGU SCAN QR ---
-        # Kita ambil frame terus menerus sampai QR ditemukan
-        user_qr_data = None
-        self.logger.info("--- [STEP 1] Menunggu Scan QR... ---")
-        
-        while user_qr_data is None:
-            frame = self.camera.get_frame()
-            if frame is None: continue # Skip jika kamera belum siap
+        # Countdown 5 detik
+        for i in range(5, 0, -1):
+            import sys
+            sys.stdout.write(f"\r    [📸] Menyiapkan jepretan dalam: {i} detik... ")
+            sys.stdout.flush()
             
-            # Cek QR di frame tersebut
-            user_qr_data = self.qr.scan(frame)
-            
-            # Optional: Tambahkan timeout jika tidak ada yg scan (biar gak infinite loop)
-            time.sleep(0.1) 
+            # PENTING: Terus ambil frame agar feed video ke Flask berjalan
+            if self.camera:
+                self.camera.get_frame()
+                
+            time.sleep(1)
 
-        self.logger.info(f"[QR] User Terdeteksi: {user_qr_data}")
+        print(f"\r    [📸] JEPRET! Menganalisis...               ", flush=True)
         
-        # --- STEP 2: BUKA TEMPAT SAMPAH ---
-        self.logger.info("--- [STEP 2] Membuka Servo... ---")
-        self.serial.send_command("OPEN")
+        # Ambil frame final untuk dikirim ke AI
+        frame = self.camera.get_frame()
         
-        # --- STEP 3: WAKTU BUANG SAMPAH ---
-        self.logger.info("--- [STEP 3] Silakan Buang Sampah (5 Detik) ---")
-        time.sleep(5) # Waktu tunggu user membuang sampah
-        
-        # --- STEP 4: AMBIL FOTO & ANALISA ---
-        self.logger.info("--- [STEP 4] Menganalisa Sampah... ---")
-        
-        # Ambil frame terbaru (snapshot)
-        snapshot_frame = self.camera.get_frame()
-        
-        # PENTING: Ini menggunakan method 'analyze_snapshot' yang saya sarankan sebelumnya
-        # Kalau kamu belum update CameraService, method ini harus disesuaikan
-        detected_label, _ = self.camera.analyze_snapshot(snapshot_frame)
-        
-        self.logger.info(f"[AI] Hasil Klasifikasi: {detected_label}")
-
-        # Tentukan poin (Contoh logika sederhana)
-        points = 0
-        if detected_label in ['bottle', 'plastic_bottle']: # Sesuaikan nama class di YOLO kamu
-            points = 10
-        elif detected_label in ['cup']:
-            points = 5
-        
-        # --- STEP 5: KIRIM KE VPS ---
-        self.logger.info("--- [STEP 5] Mengirim Data... ---")
-        if points > 0:
-            self.api.send_transaction(
-                qr_code=user_qr_data,
-                total_trash=1, # Anggap 1 item per sesi
-                points_earned=points
-            )
+        if frame is not None:
+            self.analyze_and_process(frame)
         else:
-            self.logger.warning("[AI] Tidak ada sampah valid terdeteksi. Data tidak dikirim.")
+            print("    [!] Error: Frame tetap None (Cek kabel flexible).")
+            self.force_reset_server()
 
-        # --- STEP 6: TUTUP TEMPAT SAMPAH ---
-        self.logger.info("--- [STEP 6] Menutup Servo... ---")
-        self.serial.send_command("CLOSE")
+        # Matikan kamera agar hardware dilepas kembali
+        if self.camera:
+            self.camera.release()
         
-        self.logger.info("=== Sesi Selesai ===\n")
+        self.camera = None
+        self.is_session_active = False
+        print(">>> KEMBALI STANDBY.\n" + "="*50)
 
-    def stop(self):
-        self.camera.release()
-        self.logger.info("[SYSTEM] Shutdown berhasil.")
+    def analyze_and_process(self, frame):
+        try:
+            _, img_encoded = cv2.imencode(".jpg", frame)
+            files = {"file": ("image.jpg", img_encoded.tobytes(), "image/jpeg")}
+            res = requests.post(self.VPS_AI_URL, files=files, timeout=20)
 
-if __name__ == "__main__":
-    app = MainController()
-    app.start()
+            if res.status_code == 200:
+                detected = res.json().get("data", {}).get("objects", [])
+                print(f"    [AI] Deteksi: {detected}")
+
+                if any(x in str(detected).lower() for x in ['bottle', 'plastic']):
+                    print("    ✅ HASIL: VALID (BOTOL PLASTIK)")
+                    if self.serial_ready:
+                        self.serial.send_command("OPEN")
+                        time.sleep(5)
+                        self.serial.send_command("CLOSE")
+                    self.add_points()
+                else:
+                    print("    ❌ HASIL: INVALID")
+                    self.force_reset_server()
+            else:
+                self.force_reset_server()
+        except:
+            self.force_reset_server()
+
+    def add_points(self):
+        payload = {"qr_code": self.current_qr_code, "points": 50, "amount": 1}
+        requests.post(self.VPS_SAVE_URL, json=payload, timeout=5)
+
+    def force_reset_server(self):
+        try: requests.post(self.VPS_RESET_URL, timeout=5)
+        except: pass

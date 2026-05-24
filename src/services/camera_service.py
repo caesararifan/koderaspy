@@ -1,64 +1,48 @@
 import cv2
 import os
-from ultralytics import YOLO
-from src.utils.logger import get_logger
+import time
+from dotenv import load_dotenv
 
 class CameraService:
     def __init__(self):
-        self.logger = get_logger()
+        load_dotenv()
+        # Ambil index dari .env, default 0 untuk /dev/video0
+        self.camera_index = int(os.getenv("CAMERA_INDEX", 0))
+        self.cap = None
+
+    def start_camera(self):
+        # Membuka kamera menggunakan backend V4L2
+        self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_V4L2)
         
-        # --- KONFIGURASI KAMERA ---
-        # Note: Ganti ke 0 jika nanti sudah pakai Kamera USB/Raspi Cam asli
-        # self.camera_source = 0 
-        self.camera_source = "http://192.168.1.16:4747/video" 
-        
-        self.cap = cv2.VideoCapture(self.camera_source)
-        
+        # Paksa format MJPG agar data mengalir lancar dari driver rpicam
+        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
         if not self.cap.isOpened():
-            self.logger.critical(f"Kamera tidak terdeteksi di {self.camera_source}!")
-        
-        # --- LOAD AI ---
-        model_path = "models/best.pt" if os.path.exists("models/best.pt") else "yolov8n.pt"
-        self.logger.info(f"[AI] Loading Model: {model_path} ...")
-        self.model = YOLO(model_path)
+            print(f"❌ Gagal membuka kamera /dev/video{self.camera_index}")
+            return False
+            
+        # Beri jeda 2 detik agar sensor stabil setelah inisialisasi
+        time.sleep(2.0) 
+        return True
 
     def get_frame(self):
-        """Ambil 1 frame mentah untuk QR atau AI"""
-        if not self.cap.isOpened():
-            self.logger.error("Kamera putus, mencoba reconnect...")
-            self.cap.open(self.camera_source)
+        if self.cap and self.cap.isOpened():
+            # Flush buffer: Ambil beberapa frame agar mendapatkan gambar terbaru
+            for _ in range(5):
+                self.cap.grab()
             
-        ret, frame = self.cap.read()
-        if not ret:
-            return None
-        return frame
-
-    def analyze_snapshot(self, frame):
-        """
-        Analisa 1 gambar diam.
-        Return: (label_terdeteksi, frame_hasil_gambar)
-        """
-        # Jalankan AI (Predict mode, bukan Track)
-        # conf=0.4 artinya minimal 40% yakin
-        results = self.model.predict(frame, conf=0.4, verbose=False)
-        
-        detected_label = "Unknown"
-        annotated_frame = frame # Default kalau tidak ada deteksi
-        
-        # Cek hasil deteksi
-        if len(results) > 0:
-            annotated_frame = results[0].plot() # Gambar kotak otomatis
+            ret, frame = self.cap.retrieve()
             
-            if len(results[0].boxes) > 0:
-                # Ambil objek dengan confidence tertinggi (urutan pertama)
-                box = results[0].boxes[0]
-                cls_id = int(box.cls)
-                detected_label = results[0].names[cls_id]
+            # Jika retrieve gagal, coba baca langsung sebagai backup
+            if not ret or frame is None:
+                ret, frame = self.cap.read()
                 
-                # Debugging log
-                self.logger.info(f"[AI] Terdeteksi: {detected_label} (Conf: {box.conf.item():.2f})")
-
-        return detected_label, annotated_frame
+            return frame if ret else None
+        return None
 
     def release(self):
-        self.cap.release()
+        if self.cap:
+            self.cap.release()
+            self.cap = None
